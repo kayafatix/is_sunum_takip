@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+contacts.db
+.streamlit/secrets.toml
+sunum-takip-490214-645785085213.json
+

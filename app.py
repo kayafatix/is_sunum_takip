@@ -3,6 +3,7 @@ import pandas as pd
 from datetime import datetime, date, timedelta
 import gspread
 from google.oauth2.service_account import Credentials
+import re
 
 # --- Constants ---
 ASAMALAR = [
@@ -28,15 +29,29 @@ HATIRLATMA_HEADERS = ["id", "contact_id", "mesaj", "hatirlatma_tarihi", "tamamla
 
 # --- Google Sheets Connection ---
 @st.cache_resource
-def get_gsheet_connection():
+def get_gsheet_client():
+    """Authorize the service account client once."""
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive",
     ]
     creds = Credentials.from_service_account_info(st.secrets["gcp_service_account"], scopes=scopes)
-    client = gspread.authorize(creds)
-    spreadsheet = client.open(st.secrets["spreadsheet_name"])
-    return spreadsheet
+    return gspread.authorize(creds)
+
+
+def get_service_account_email():
+    return st.secrets["gcp_service_account"]["client_email"]
+
+
+def open_spreadsheet_by_url(client, url):
+    """Open a Google Sheet by URL."""
+    return client.open_by_url(url)
+
+
+def extract_sheet_id(url):
+    """Extract spreadsheet ID from a Google Sheets URL."""
+    match = re.search(r"/spreadsheets/d/([a-zA-Z0-9_-]+)", url)
+    return match.group(1) if match else None
 
 
 def get_or_create_worksheet(spreadsheet, title, headers):
@@ -201,7 +216,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# --- Custom CSS for mobile-friendly design ---
+# --- Custom CSS ---
 st.markdown("""
 <style>
     .block-container {
@@ -256,20 +271,157 @@ st.markdown("""
     }
     .stat-card h2 { margin: 0; font-size: 2em; }
     .stat-card p { margin: 5px 0 0 0; font-size: 0.85em; opacity: 0.9; }
+    .setup-box {
+        background: #e8f5e9;
+        border: 2px solid #4CAF50;
+        border-radius: 12px;
+        padding: 20px;
+        margin: 10px 0;
+    }
+    .setup-box h3 { margin-top: 0; }
+    .email-box {
+        background: #fff3e0;
+        border: 1px solid #FF9800;
+        border-radius: 8px;
+        padding: 12px;
+        font-family: monospace;
+        font-size: 0.9em;
+        word-break: break-all;
+        margin: 8px 0;
+    }
 </style>
 """, unsafe_allow_html=True)
 
-# --- Connect to Google Sheets ---
+
+# ============================================================
+# STEP 1: Connect to service account
+# ============================================================
 try:
-    spreadsheet = get_gsheet_connection()
+    client = get_gsheet_client()
+    sa_email = get_service_account_email()
 except Exception as e:
-    st.error(f"Google Sheets bağlantısı kurulamadı: {e}")
-    st.info("Lütfen `.streamlit/secrets.toml` dosyasını veya Streamlit Cloud secrets ayarlarını kontrol edin.")
+    st.error(f"Servis hesabı bağlantısı kurulamadı: {e}")
     st.stop()
+
+
+# ============================================================
+# STEP 2: Landing page — user connects their own Google Sheet
+# ============================================================
+# Check if sheet URL is in query params (bookmarkable link)
+params = st.query_params
+sheet_url_param = params.get("sheet", "")
+
+if "sheet_url" not in st.session_state:
+    st.session_state.sheet_url = sheet_url_param or ""
+if "connected" not in st.session_state:
+    st.session_state.connected = False
+
+# If we have a URL from query params, try to connect automatically
+if sheet_url_param and not st.session_state.connected:
+    try:
+        spreadsheet = open_spreadsheet_by_url(client, sheet_url_param)
+        st.session_state.sheet_url = sheet_url_param
+        st.session_state.connected = True
+    except Exception:
+        st.session_state.connected = False
+
+# Show connection page if not connected
+if not st.session_state.connected:
+    st.markdown("## 📋 İş Sunum Takip")
+    st.markdown("---")
+
+    st.markdown(
+        '<div class="setup-box">'
+        "<h3>🔗 Google Sheets'ini Bağla</h3>"
+        "<p>Bu uygulama verilerini <strong>senin kendi Google Sheets</strong> dosyanda saklar. "
+        "Her kullanıcı kendi dosyasını bağlar, veriler sadece sana aittir.</p>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+    st.markdown("### 📝 Kurulum (Sadece İlk Seferde)")
+    st.markdown(
+        "**1.** Google Drive'ında yeni bir **Google Sheets** dosyası oluştur (ismi ne olursa olsun)\n\n"
+        "**2.** Dosyayı aşağıdaki e-posta adresiyle **Düzenleyici (Editor)** olarak paylaş:"
+    )
+
+    st.markdown(
+        f'<div class="email-box">📧 {sa_email}</div>',
+        unsafe_allow_html=True,
+    )
+    st.caption("Bu adresi kopyala → Google Sheets'te Paylaş butonuna tıkla → Yapıştır → Düzenleyici seç → Gönder")
+
+    st.markdown("**3.** Sheets URL'ini aşağıya yapıştır:")
+
+    input_url = st.text_input(
+        "Google Sheets URL",
+        placeholder="https://docs.google.com/spreadsheets/d/...",
+        key="url_input",
+    )
+
+    if st.button("🔗 Bağlan", use_container_width=True, type="primary"):
+        if not input_url.strip():
+            st.error("Lütfen bir URL girin.")
+        elif not extract_sheet_id(input_url.strip()):
+            st.error("Geçersiz Google Sheets URL'i. URL şöyle olmalı: https://docs.google.com/spreadsheets/d/...")
+        else:
+            with st.spinner("Bağlanıyor..."):
+                try:
+                    spreadsheet = open_spreadsheet_by_url(client, input_url.strip())
+                    st.session_state.sheet_url = input_url.strip()
+                    st.session_state.connected = True
+                    # Save URL in query params for bookmarking
+                    st.query_params["sheet"] = extract_sheet_id(input_url.strip())
+                    st.success(f"✅ '{spreadsheet.title}' dosyasına bağlandı!")
+                    st.rerun()
+                except gspread.exceptions.SpreadsheetNotFound:
+                    st.error("❌ Dosya bulunamadı. Dosyayı yukarıdaki e-posta adresiyle paylaştığından emin ol.")
+                except gspread.exceptions.NoValidUrlKeyFound:
+                    st.error("❌ Geçersiz URL. Lütfen Google Sheets URL'ini kontrol et.")
+                except Exception as e:
+                    st.error(f"❌ Bağlantı hatası: {e}")
+
+    st.markdown("---")
+    st.markdown(
+        "💡 **İpucu:** Bağlandıktan sonra tarayıcı adres çubuğundaki URL'yi kaydet. "
+        "Bir daha URL girmen gerekmez — doğrudan o linkten açarsın."
+    )
+    st.stop()
+
+
+# ============================================================
+# STEP 3: Connected — open the spreadsheet
+# ============================================================
+# Reconstruct full URL from sheet ID in query params if needed
+if sheet_url_param and not st.session_state.sheet_url.startswith("http"):
+    st.session_state.sheet_url = f"https://docs.google.com/spreadsheets/d/{sheet_url_param}"
+
+try:
+    spreadsheet = open_spreadsheet_by_url(client, st.session_state.sheet_url)
+except Exception as e:
+    st.error(f"Google Sheets bağlantısı koptu: {e}")
+    st.session_state.connected = False
+    st.session_state.sheet_url = ""
+    if "sheet" in st.query_params:
+        del st.query_params["sheet"]
+    st.rerun()
 
 ws_contacts = get_or_create_worksheet(spreadsheet, "contacts", CONTACT_HEADERS)
 ws_notlar = get_or_create_worksheet(spreadsheet, "notlar", NOTLAR_HEADERS)
 ws_hatirlatma = get_or_create_worksheet(spreadsheet, "hatirlatmalar", HATIRLATMA_HEADERS)
+
+
+# --- Sidebar: connection info ---
+with st.sidebar:
+    st.markdown(f"**📄 {spreadsheet.title}**")
+    st.caption(f"Bağlı Google Sheets dosyan")
+    if st.button("🔌 Bağlantıyı Kes"):
+        st.session_state.connected = False
+        st.session_state.sheet_url = ""
+        if "sheet" in st.query_params:
+            del st.query_params["sheet"]
+        st.rerun()
+
 
 # --- Check for due reminders ---
 today_str = date.today().isoformat()
